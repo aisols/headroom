@@ -2070,6 +2070,19 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     },
                 },
             },
+            "usage_estimates": {
+                "requests_total": m.usage_estimate_requests_total,
+                "prompt_tokens_estimated": m.usage_estimate_prompt_tokens_total,
+                "estimated_output_tokens": m.usage_estimate_output_tokens_total,
+                "estimated_cost_usd": round(m.usage_estimate_cost_usd_total, 8),
+                "pricing_unavailable": m.usage_estimate_pricing_unavailable,
+                "tokenizer_fallbacks": m.usage_estimate_tokenizer_fallbacks,
+                "included_in_savings": False,
+                "description": (
+                    "Count-only /v1/usage/estimate calls. These estimates do not "
+                    "invoke compression or upstream APIs and are not mixed into realized savings."
+                ),
+            },
             "requests": {
                 "total": m.requests_total,
                 "cached": m.requests_cached,
@@ -2927,6 +2940,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     @app.post("/v1/compress")
     async def compress_messages(request: Request):
         return await proxy.handle_compress(request)
+
+    # Count-only endpoint: estimates prompt/output tokens and cost without
+    # compression, upstream calls, or savings accounting.
+    @app.post("/v1/usage/estimate")
+    async def usage_estimate(request: Request):
+        return await proxy.handle_usage_estimate(request)
 
     register_provider_routes(app, proxy)
 

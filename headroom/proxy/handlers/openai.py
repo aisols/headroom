@@ -5752,6 +5752,53 @@ class OpenAIHandlerMixin:
                 },
             )
 
+    async def handle_usage_estimate(self, request: Request) -> JSONResponse:
+        """Estimate tokens and cost without compression or upstream calls.
+
+        POST /v1/usage/estimate
+        Body: OpenAI Chat Completions style {"model": "...", "messages": [...]}.
+        """
+        from fastapi.responses import JSONResponse
+
+        from headroom.proxy.helpers import _read_request_json
+        from headroom.proxy.usage_estimator import estimate_usage_from_payload
+
+        try:
+            body = await _read_request_json(request)
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "invalid_request",
+                        "message": "Invalid JSON in request body.",
+                    }
+                },
+            )
+
+        try:
+            estimate = estimate_usage_from_payload(
+                body,
+                provider=getattr(self, "openai_provider", None),
+                cost_tracker=getattr(self, "cost_tracker", None),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "invalid_request",
+                        "message": str(exc),
+                    }
+                },
+            )
+
+        metrics = getattr(self, "metrics", None)
+        if metrics is not None:
+            metrics.record_usage_estimate(estimate)
+
+        return JSONResponse(estimate.to_response_dict())
+
     async def handle_passthrough(
         self,
         request: Request,

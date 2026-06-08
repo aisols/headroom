@@ -86,6 +86,12 @@ class PrometheusMetrics:
         self.tokens_input_total = 0
         self.tokens_output_total = 0
         self.tokens_saved_total = 0
+        self.usage_estimate_requests_total = 0
+        self.usage_estimate_prompt_tokens_total = 0
+        self.usage_estimate_output_tokens_total = 0
+        self.usage_estimate_cost_usd_total = 0.0
+        self.usage_estimate_pricing_unavailable = 0
+        self.usage_estimate_tokenizer_fallbacks = 0
         # Sum of tokens we actually attempted to compress across the
         # session: extracted units that passed all gates + tool-schema
         # tokens we ran compaction against. Excludes prefix-frozen
@@ -267,6 +273,12 @@ class PrometheusMetrics:
             self.tokens_input_total = 0
             self.tokens_output_total = 0
             self.tokens_saved_total = 0
+            self.usage_estimate_requests_total = 0
+            self.usage_estimate_prompt_tokens_total = 0
+            self.usage_estimate_output_tokens_total = 0
+            self.usage_estimate_cost_usd_total = 0.0
+            self.usage_estimate_pricing_unavailable = 0
+            self.usage_estimate_tokenizer_fallbacks = 0
             self.attempted_input_tokens_total = 0
 
             self.compressions_by_strategy.clear()
@@ -542,6 +554,28 @@ class PrometheusMetrics:
             "by_path": dict(self.inbound_requests_by_path),
             "by_status": dict(self.inbound_responses_by_status),
         }
+
+    def record_usage_estimate(self, estimate: object) -> None:
+        """Record count-only usage estimator calls separately from real LLM usage.
+
+        Estimate-only calls must not inflate compression savings or request totals:
+        they do not call upstream and they do not represent realized model spend.
+        """
+        self.usage_estimate_requests_total += 1
+        self.usage_estimate_prompt_tokens_total += max(
+            int(getattr(estimate, "prompt_tokens", 0) or 0),
+            0,
+        )
+        output_tokens = getattr(estimate, "assumed_output_tokens_for_cost", None)
+        if output_tokens is not None:
+            self.usage_estimate_output_tokens_total += max(int(output_tokens or 0), 0)
+        total_cost = getattr(estimate, "estimated_total_cost_usd", None)
+        if total_cost is not None:
+            self.usage_estimate_cost_usd_total += max(float(total_cost), 0.0)
+        if not bool(getattr(estimate, "pricing_available", False)):
+            self.usage_estimate_pricing_unavailable += 1
+        if str(getattr(estimate, "tokenizer_backend", "")).startswith("fallback"):
+            self.usage_estimate_tokenizer_fallbacks += 1
 
     async def record_request(
         self,
