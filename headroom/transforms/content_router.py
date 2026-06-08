@@ -75,6 +75,50 @@ def _log_router_debug(event: str, **payload: Any) -> None:
     logger.debug("event=%s %s", event, _router_debug_dumps(payload))
 
 
+def _text_token_estimate(content: str) -> int:
+    """Cheap token-ish count for router accounting fields.
+
+    These counters are operational diagnostics, not billing numbers; use the
+    same word-count approximation already used inside RouterCompressionResult.
+    """
+    return len(content.split())
+
+
+def _add_text_accounting(
+    counts: dict[str, int] | None,
+    prefix: str,
+    content: str,
+) -> None:
+    if counts is None:
+        return
+    counts.setdefault(f"{prefix}_tokens", 0)
+    counts.setdefault(f"{prefix}_bytes", 0)
+    counts[f"{prefix}_tokens"] += _text_token_estimate(content)
+    counts[f"{prefix}_bytes"] += len(content.encode("utf-8", errors="replace"))
+
+
+def _add_compression_accounting(
+    counts: dict[str, int] | None,
+    original: str,
+    compressed: str,
+    result: RouterCompressionResult,
+) -> None:
+    if counts is None:
+        return
+    original_tokens = getattr(result, "total_original_tokens", 0) or _text_token_estimate(original)
+    compressed_tokens = getattr(result, "total_compressed_tokens", 0) or _text_token_estimate(compressed)
+    counts.setdefault("compressed_input_tokens", 0)
+    counts.setdefault("compressed_output_tokens", 0)
+    counts.setdefault("compressed_tokens_saved", 0)
+    counts.setdefault("compressed_input_bytes", 0)
+    counts.setdefault("compressed_output_bytes", 0)
+    counts["compressed_input_tokens"] += original_tokens
+    counts["compressed_output_tokens"] += compressed_tokens
+    counts["compressed_tokens_saved"] += max(0, original_tokens - compressed_tokens)
+    counts["compressed_input_bytes"] += len(original.encode("utf-8", errors="replace"))
+    counts["compressed_output_bytes"] += len(compressed.encode("utf-8", errors="replace"))
+
+
 def _json_shape(content: str) -> dict[str, Any]:
     try:
         parsed = json.loads(content)
@@ -2085,11 +2129,13 @@ class ContentRouter(Transform):
                     if decision.protect:
                         result_slots[i] = message
                         reason = decision.reason or "unknown"
+                        transforms_applied.append("router:excluded:tool")
                         transforms_applied.append(f"router:protected:exact_context:{reason}")
                         route_counts.setdefault("protected_exact_context", 0)
                         route_counts.setdefault(f"protected_{reason}", 0)
                         route_counts["protected_exact_context"] += 1
                         route_counts[f"protected_{reason}"] += 1
+                        _add_text_accounting(route_counts, "protected_exact_context", content)
                         continue
                     if messages_from_end <= read_protection_window:
                         # Recent — protect as before
@@ -2122,6 +2168,7 @@ class ContentRouter(Transform):
                         route_counts.setdefault(f"protected_{reason}", 0)
                         route_counts["protected_exact_context"] += 1
                         route_counts[f"protected_{reason}"] += 1
+                        _add_text_accounting(route_counts, "protected_exact_context", content)
                         continue
                 # Look up tool-specific compression bias for OpenAI tool messages
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
@@ -2247,7 +2294,7 @@ class ContentRouter(Transform):
             compressor_timing["parallel_compress_total"] = parallel_ms
 
             # --- Pass 3: Merge results back (sequential, updates caches) ---
-            for (slot_idx, _, _, _, content_key), (result, compress_ms) in zip(
+            for (slot_idx, task_content, _, _, content_key), (result, compress_ms) in zip(
                 pending_tasks, task_results
             ):
                 message = messages[slot_idx]
@@ -2270,6 +2317,12 @@ class ContentRouter(Transform):
                     )
                     compressed_details.append(
                         f"{result.strategy_used.value}:{result.compression_ratio:.2f}"
+                    )
+                    _add_compression_accounting(
+                        route_counts,
+                        task_content,
+                        result.compressed,
+                        result,
                     )
                 else:
                     # Didn't compress — add to skip set
@@ -2500,6 +2553,7 @@ class ContentRouter(Transform):
                         if decision.protect:
                             new_blocks.append(block)
                             reason = decision.reason or "unknown"
+                            transforms_applied.append("router:excluded:tool")
                             transforms_applied.append(
                                 f"router:protected:exact_context:{reason}"
                             )
@@ -2508,6 +2562,9 @@ class ContentRouter(Transform):
                                 route_counts.setdefault(f"protected_{reason}", 0)
                                 route_counts["protected_exact_context"] += 1
                                 route_counts[f"protected_{reason}"] += 1
+                                _add_text_accounting(
+                                    route_counts, "protected_exact_context", tool_content
+                                )
                             continue
                     if messages_from_end <= read_protection_window:
                         # Recent — protect as before
@@ -2543,6 +2600,9 @@ class ContentRouter(Transform):
                             route_counts.setdefault(f"protected_{reason}", 0)
                             route_counts["protected_exact_context"] += 1
                             route_counts[f"protected_{reason}"] += 1
+                            _add_text_accounting(
+                                route_counts, "protected_exact_context", tool_content
+                            )
                         continue
 
                 # Look up tool-specific compression bias
@@ -2624,6 +2684,12 @@ class ContentRouter(Transform):
                             compressed_details.append(
                                 f"tool:{result.strategy_used.value}:{result.compression_ratio:.2f}"
                             )
+                        _add_compression_accounting(
+                            route_counts,
+                            tool_content,
+                            result.compressed,
+                            result,
+                        )
                         any_compressed = True
                         continue
                     else:
@@ -2710,6 +2776,12 @@ class ContentRouter(Transform):
                             compressed_details.append(
                                 f"text:{result.strategy_used.value}:{result.compression_ratio:.2f}"
                             )
+                        _add_compression_accounting(
+                            route_counts,
+                            text_content,
+                            result.compressed,
+                            result,
+                        )
                         any_compressed = True
                         continue
                     else:

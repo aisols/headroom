@@ -16,7 +16,6 @@ from typing import Any
 
 from ..config import ExactContextProtectionConfig
 
-
 READ_LIKE_TOOL_NAMES: frozenset[str] = frozenset(
     name.casefold()
     for name in (
@@ -24,6 +23,8 @@ READ_LIKE_TOOL_NAMES: frozenset[str] = frozenset(
         "read",
         "read_file",
         "ReadFile",
+        "view",
+        "open_file",
         "filesystem_read",
         "file_read",
     )
@@ -76,7 +77,7 @@ _NO_PROTECTION = ExactContextDecision(
 
 
 _PATH_KEYS = ("path", "file_path", "filepath", "filename", "uri")
-_OFFSET_KEYS = ("offset", "start", "start_line", "line_offset")
+_OFFSET_KEYS = ("offset", "start", "start_line", "line", "line_offset")
 _LIMIT_KEYS = ("limit", "end", "end_line", "num_lines")
 
 
@@ -194,7 +195,12 @@ def classify_source_of_truth_content(
     if any(marker in lower for marker in schema_markers):
         return _decision("schema_or_api_contract", "schema", 0.96, cfg)
 
-    if "diff --git" in lower or ("@@" in sample and "--- a/" in sample and "+++ b/" in sample):
+    if (
+        "diff --git" in lower
+        or "*** begin patch" in lower
+        or ("@@" in sample and "*** update file:" in lower)
+        or ("@@" in sample and "--- a/" in sample and "+++ b/" in sample)
+    ):
         return _decision("diff_or_patch", "diff_patch", 0.95, cfg)
 
     source_headings = (

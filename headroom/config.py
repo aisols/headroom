@@ -205,9 +205,11 @@ class AnchorConfig:
 # Glob: Returns compact file path lists used for navigation. Low token count,
 #   not worth compressing.
 # Tool outputs that are reference data and must NOT be compressed.
-# Read/Glob/Grep contain exact file contents/search results the agent needs for edits.
+# Read outputs contain exact file contents the agent needs for edits.
 # Write/Edit record what changes were made — compressing them causes duplicate/conflicting edits.
-# Bash is NOT excluded — its outputs (build logs, test output) are ideal compression targets.
+# Bash/Grep/Glob are NOT excluded by default — their bulky logs/search/file-list
+# outputs are ideal compression targets unless exact-context policy identifies a
+# source-of-truth artifact.
 DEFAULT_EXCLUDE_TOOLS: frozenset[str] = frozenset(
     {
         "Read",
@@ -215,19 +217,13 @@ DEFAULT_EXCLUDE_TOOLS: frozenset[str] = frozenset(
         "read_file",
         "filesystem_read",
         "file_read",
-        "Glob",
-        "Grep",
         "Write",
         "Edit",
-        "Bash",
         # Lowercase variants for case-insensitive matching
         "read",
         "readfile",
-        "glob",
-        "grep",
         "write",
         "edit",
-        "bash",
     }
 )
 
