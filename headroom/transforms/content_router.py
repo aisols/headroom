@@ -45,11 +45,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from ..config import DEFAULT_EXCLUDE_TOOLS, ReadLifecycleConfig, TransformResult
+from ..config import (
+    DEFAULT_EXCLUDE_TOOLS,
+    ExactContextProtectionConfig,
+    ReadLifecycleConfig,
+    TransformResult,
+)
 from ..tokenizer import Tokenizer
 from .base import Transform
 from .content_detector import ContentType, DetectionResult
 from .content_detector import detect_content_type as _regex_detect_content_type
+from .exact_context_policy import (
+    ExactContextInput,
+    build_tool_metadata_map,
+    classify_exact_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -483,6 +493,13 @@ class ContentRouterConfig:
     # in DEFAULT_EXCLUDE_TOOLS.  0.0 = always exclude all (old behavior).
     protect_recent_reads_fraction: float = (
         0.0  # 0.0 = protect ALL excluded-tool outputs (safest for coding agents)
+    )
+
+    # Exact-context policy protects Read/read_file and source-of-truth paths even
+    # when adaptive age-based excluded-tool protection would otherwise fall
+    # through to compression.
+    exact_context_protection: ExactContextProtectionConfig = field(
+        default_factory=ExactContextProtectionConfig
     )
 
     # Adaptive compression ratio: scales with context pressure.
@@ -1895,6 +1912,7 @@ class ContentRouter(Transform):
 
         # Build tool name map for exclusion checking
         tool_name_map = self._build_tool_name_map(messages)
+        tool_metadata_map = build_tool_metadata_map(messages)
 
         # Compute excluded tool IDs based on config
         exclude_tools = (
@@ -2018,6 +2036,7 @@ class ContentRouter(Transform):
                     transforms_applied,
                     excluded_tool_ids,
                     tool_name_map=tool_name_map,
+                    tool_metadata_map=tool_metadata_map,
                     route_counts=route_counts,
                     compressed_details=compressed_details,
                     min_ratio=min_ratio,
@@ -2039,12 +2058,39 @@ class ContentRouter(Transform):
                 route_counts["non_string"] += 1
                 continue
 
-            # Skip OpenAI-style tool messages for excluded tools
-            # BUT: allow compression of old excluded-tool outputs beyond the
-            # adaptive protection window (age-based decay).
+            # Skip OpenAI-style tool messages for excluded tools.  Exact-context
+            # policy runs before age-based fallthrough so Read/read_file and
+            # source-of-truth paths remain verbatim even when old/token-mode.
             if role == "tool":
                 tool_call_id = message.get("tool_call_id", "")
+                metadata = tool_metadata_map.get(tool_call_id)
+                tool_name = (metadata.tool_name if metadata else None) or tool_name_map.get(
+                    tool_call_id, ""
+                )
                 if tool_call_id in excluded_tool_ids:
+                    decision = classify_exact_context(
+                        ExactContextInput(
+                            role=role,
+                            tool_name=tool_name,
+                            tool_call_id=tool_call_id,
+                            file_path=metadata.file_path if metadata else None,
+                            read_offset=metadata.read_offset if metadata else None,
+                            read_limit=metadata.read_limit if metadata else None,
+                            content=content,
+                            message_index=i,
+                            messages_from_end=messages_from_end,
+                        ),
+                        self.config.exact_context_protection,
+                    )
+                    if decision.protect:
+                        result_slots[i] = message
+                        reason = decision.reason or "unknown"
+                        transforms_applied.append(f"router:protected:exact_context:{reason}")
+                        route_counts.setdefault("protected_exact_context", 0)
+                        route_counts.setdefault(f"protected_{reason}", 0)
+                        route_counts["protected_exact_context"] += 1
+                        route_counts[f"protected_{reason}"] += 1
+                        continue
                     if messages_from_end <= read_protection_window:
                         # Recent — protect as before
                         result_slots[i] = message
@@ -2052,10 +2098,32 @@ class ContentRouter(Transform):
                         route_counts["excluded_tool"] += 1
                         continue
                     # Old excluded-tool output — fall through to compression
-                    # (the LLM is unlikely to need exact content from this far back,
-                    # and CCR provides retrieval if it does)
+                    # unless exact-context policy protected it above.
+                elif self.config.exact_context_protection.protect_source_of_truth_content:
+                    decision = classify_exact_context(
+                        ExactContextInput(
+                            role=role,
+                            tool_name=tool_name,
+                            tool_call_id=tool_call_id,
+                            file_path=metadata.file_path if metadata else None,
+                            read_offset=metadata.read_offset if metadata else None,
+                            read_limit=metadata.read_limit if metadata else None,
+                            content=content,
+                            message_index=i,
+                            messages_from_end=messages_from_end,
+                        ),
+                        self.config.exact_context_protection,
+                    )
+                    if decision.protect:
+                        result_slots[i] = message
+                        reason = decision.reason or "unknown"
+                        transforms_applied.append(f"router:protected:exact_context:{reason}")
+                        route_counts.setdefault("protected_exact_context", 0)
+                        route_counts.setdefault(f"protected_{reason}", 0)
+                        route_counts["protected_exact_context"] += 1
+                        route_counts[f"protected_{reason}"] += 1
+                        continue
                 # Look up tool-specific compression bias for OpenAI tool messages
-                tool_name = tool_name_map.get(tool_call_id, "")
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
             # Protection 1: Never compress user messages (unless overridden)
@@ -2222,6 +2290,13 @@ class ContentRouter(Transform):
             parts.append(f"{len(compressed_details)} compressed ({', '.join(compressed_details)})")
         if route_counts["excluded_tool"]:
             parts.append(f"{route_counts['excluded_tool']} excluded (Read/Glob)")
+        if route_counts.get("protected_exact_context"):
+            reason_parts = []
+            for key, count in sorted(route_counts.items()):
+                if key.startswith("protected_") and key != "protected_exact_context" and count:
+                    reason_parts.append(f"{key.removeprefix('protected_')}={count}")
+            suffix = f" ({', '.join(reason_parts)})" if reason_parts else ""
+            parts.append(f"{route_counts['protected_exact_context']} protected exact context{suffix}")
         if route_counts["user_msg"]:
             parts.append(f"{route_counts['user_msg']} skipped (user)")
         if route_counts["small"]:
@@ -2308,6 +2383,7 @@ class ContentRouter(Transform):
         transforms_applied: list[str],
         excluded_tool_ids: set[str],
         tool_name_map: dict[str, str] | None = None,
+        tool_metadata_map: dict[str, Any] | None = None,
         route_counts: dict[str, int] | None = None,
         compressed_details: list[str] | None = None,
         min_ratio: float = 0.85,
@@ -2397,9 +2473,42 @@ class ContentRouter(Transform):
 
             # Handle tool_result blocks
             if block_type == "tool_result":
-                # Check if tool is excluded from compression
+                # Check if tool is excluded from compression.  Exact-context
+                # policy wins over age-based fallthrough for read-like tools and
+                # source-of-truth paths.
                 tool_use_id = block.get("tool_use_id", "")
+                tool_content = block.get("content", "")
+                metadata = (tool_metadata_map or {}).get(tool_use_id)
+                tool_name = (metadata.tool_name if metadata else None) or (tool_name_map or {}).get(
+                    tool_use_id, ""
+                )
                 if tool_use_id in excluded_tool_ids:
+                    if isinstance(tool_content, str):
+                        decision = classify_exact_context(
+                            ExactContextInput(
+                                role=role,
+                                tool_name=tool_name,
+                                tool_call_id=tool_use_id,
+                                file_path=metadata.file_path if metadata else None,
+                                read_offset=metadata.read_offset if metadata else None,
+                                read_limit=metadata.read_limit if metadata else None,
+                                content=tool_content,
+                                messages_from_end=messages_from_end,
+                            ),
+                            self.config.exact_context_protection,
+                        )
+                        if decision.protect:
+                            new_blocks.append(block)
+                            reason = decision.reason or "unknown"
+                            transforms_applied.append(
+                                f"router:protected:exact_context:{reason}"
+                            )
+                            if route_counts is not None:
+                                route_counts.setdefault("protected_exact_context", 0)
+                                route_counts.setdefault(f"protected_{reason}", 0)
+                                route_counts["protected_exact_context"] += 1
+                                route_counts[f"protected_{reason}"] += 1
+                            continue
                     if messages_from_end <= read_protection_window:
                         # Recent — protect as before
                         new_blocks.append(block)
@@ -2408,9 +2517,35 @@ class ContentRouter(Transform):
                             route_counts["excluded_tool"] += 1
                         continue
                     # Old excluded-tool output — fall through to compression
+                elif (
+                    isinstance(tool_content, str)
+                    and self.config.exact_context_protection.protect_source_of_truth_content
+                ):
+                    decision = classify_exact_context(
+                        ExactContextInput(
+                            role=role,
+                            tool_name=tool_name,
+                            tool_call_id=tool_use_id,
+                            file_path=metadata.file_path if metadata else None,
+                            read_offset=metadata.read_offset if metadata else None,
+                            read_limit=metadata.read_limit if metadata else None,
+                            content=tool_content,
+                            messages_from_end=messages_from_end,
+                        ),
+                        self.config.exact_context_protection,
+                    )
+                    if decision.protect:
+                        new_blocks.append(block)
+                        reason = decision.reason or "unknown"
+                        transforms_applied.append(f"router:protected:exact_context:{reason}")
+                        if route_counts is not None:
+                            route_counts.setdefault("protected_exact_context", 0)
+                            route_counts.setdefault(f"protected_{reason}", 0)
+                            route_counts["protected_exact_context"] += 1
+                            route_counts[f"protected_{reason}"] += 1
+                        continue
 
                 # Look up tool-specific compression bias
-                tool_name = (tool_name_map or {}).get(tool_use_id, "")
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
                 tool_content = block.get("content", "")

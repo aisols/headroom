@@ -211,6 +211,10 @@ class AnchorConfig:
 DEFAULT_EXCLUDE_TOOLS: frozenset[str] = frozenset(
     {
         "Read",
+        "ReadFile",
+        "read_file",
+        "filesystem_read",
+        "file_read",
         "Glob",
         "Grep",
         "Write",
@@ -218,6 +222,7 @@ DEFAULT_EXCLUDE_TOOLS: frozenset[str] = frozenset(
         "Bash",
         # Lowercase variants for case-insensitive matching
         "read",
+        "readfile",
         "glob",
         "grep",
         "write",
@@ -231,6 +236,62 @@ _READ_TOOL_NAMES: frozenset[str] = frozenset({"Read", "read"})
 _EDIT_TOOL_NAMES: frozenset[str] = frozenset({"Edit", "edit"})
 _WRITE_TOOL_NAMES: frozenset[str] = frozenset({"Write", "write"})
 _MUTATING_TOOL_NAMES: frozenset[str] = _EDIT_TOOL_NAMES | _WRITE_TOOL_NAMES
+
+
+@dataclass
+class ExactContextProtectionConfig:
+    """Proxy-side protection for exact/source-of-truth coding context."""
+
+    enabled: bool = True
+
+    protect_full_file_reads: bool = True
+    protect_partial_file_reads: bool = True
+    protect_source_of_truth_paths: bool = True
+    protect_source_of_truth_content: bool = True
+
+    compress_old_reads_by_age: bool = False
+    compress_old_source_docs_by_age: bool = False
+
+    allow_stale_read_replacement: bool = True
+    allow_superseded_read_replacement: bool = False
+
+    autoexpand_source_of_truth_ccr: bool = True
+    source_path_patterns: tuple[str, ...] = (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "llms.txt",
+        "llms-full.txt",
+        "README.md",
+        "PLAN.md",
+        "GOAL.md",
+        "ARCHITECTURE.md",
+        "DESIGN.md",
+        "SPEC.md",
+        "SPECS.md",
+        "ROADMAP.md",
+        "REQUIREMENTS.md",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "CHANGELOG.md",
+        "MIGRATION.md",
+        "API.md",
+        "PROMPT.md",
+        "SYSTEM_PROMPT.md",
+        "docs/**/plan*",
+        "docs/**/goal*",
+        "docs/**/architecture*",
+        "docs/**/design*",
+        "docs/**/spec*",
+        "docs/**/requirements*",
+        "docs/**/roadmap*",
+        "docs/**/migration*",
+        "docs/**/api*",
+        "docs/project-records/**",
+        ".cursor/rules/**",
+        ".cursorrules",
+    )
+    content_classifier_mode: str = "high_confidence"  # off | high_confidence | balanced
 
 
 @dataclass
@@ -467,6 +528,9 @@ class HeadroomConfig:
     cache_optimizer: CacheOptimizerConfig = field(default_factory=CacheOptimizerConfig)
     ccr: CCRConfig = field(default_factory=CCRConfig)  # Compress-Cache-Retrieve
     prefix_freeze: PrefixFreezeConfig = field(default_factory=PrefixFreezeConfig)
+    exact_context_protection: ExactContextProtectionConfig = field(
+        default_factory=ExactContextProtectionConfig
+    )
 
     # Output buffer reserved for the model's response when sizing the
     # incoming context. Previously lived on RollingWindowConfig; hoisted
